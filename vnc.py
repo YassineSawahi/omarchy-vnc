@@ -53,6 +53,9 @@ LOG = os.path.join(RUNTIME, "omarchy-vnc.log")
 LET_IN = os.path.join(RUNTIME, "omarchy-vnc.guests.json")   # names let in right now
 GATE_STATE = os.path.join(RUNTIME, "omarchy-vnc.gate.json")  # the gate's pid and live sessions
 GATE_LOG = os.path.join(RUNTIME, "omarchy-vnc.gate.log")
+GATE_LOG_LIMIT = 256 * 1024   # bytes: past this the gate's log starts over
+GUEST_SESSIONS = 2            # at once per guest: a viewer, and one reconnecting
+GUEST_IDLE = 30 * 60          # seconds: a guest session with nothing sent either way is cut
 WAYVNC = ["wayvnc", "--gpu", "--max-fps=60"]
 
 
@@ -380,11 +383,34 @@ def gate():
     host, upstream = cfg.get("address", "127.0.0.1"), int(cfg.get("port", 5900))
     port, _ = read_guests()
     sessions = {}  # name → {(guest side, wayvnc side), …}
+    starting = {}  # name → sessions still reaching wayvnc
+    heard = {}     # (guest side, wayvnc side) → when either side last sent something
+    hung_up = {}   # address → (quiet until, hang-ups not logged since)
     open_for = let_in()
     closing = False
 
     def log(message):
+        # Whoever can reach the guest port can make the gate write; keep its log small.
+        try:
+            if os.fstat(sys.stdout.fileno()).st_size > GATE_LOG_LIMIT:
+                os.ftruncate(sys.stdout.fileno(), 0)
+                print(time.strftime("%F %T"), f"log started over at {GATE_LOG_LIMIT // 1024} KB", flush=True)
+        except (OSError, ValueError):
+            pass
         print(time.strftime("%F %T"), message, flush=True)
+
+    def refuse(address, why):
+        """Log a hang-up, at most once a minute for each address."""
+        now = time.monotonic()
+        until, missed = hung_up.get(address, (0, 0))
+        if now < until:
+            hung_up[address] = (until, missed + 1)
+            return
+        log(f"hung up on {address}: {why}" + (f" ({missed} more since the last line)" if missed else ""))
+        if len(hung_up) > 256:
+            for a in [a for a, (u, m) in hung_up.items() if u < now and not m]:
+                del hung_up[a]
+        hung_up[address] = (now + 60, 0)
 
     def save():
         if closing:  # sessions winding down mustn't bring the state back
@@ -402,9 +428,10 @@ def gate():
             for writer in pair:
                 writer.close()
 
-    async def pipe(reader, writer):
+    async def pipe(reader, writer, pair):
         try:
             while data := await reader.read(1 << 16):
+                heard[pair] = time.monotonic()
                 writer.write(data)
                 await writer.drain()
         except (ConnectionError, OSError):
@@ -416,23 +443,32 @@ def gate():
         address = plain((writer.get_extra_info("peername") or ("",))[0])
         name = guest_at(address)
         if not name:
-            log(f"hung up on {address}: not a guest who's let in")
+            refuse(address, "not a guest who's let in")
             writer.close()
             return
+        if len(sessions.get(name) or ()) + starting.get(name, 0) >= GUEST_SESSIONS:
+            refuse(address, f"{name} already has {GUEST_SESSIONS} sessions open")
+            writer.close()
+            return
+        starting[name] = starting.get(name, 0) + 1
         try:
             up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(host, upstream), 5)
         except (OSError, asyncio.TimeoutError) as e:
             log(f"{name}: wayvnc didn't answer on {host}:{upstream} ({e})")
             writer.close()
             return
+        finally:
+            starting[name] -= 1
         pair = (writer, up_writer)
+        heard[pair] = time.monotonic()
         sessions.setdefault(name, set()).add(pair)
         save()
         log(f"{name} connected from {address}")
         try:
-            await asyncio.gather(pipe(reader, up_writer), pipe(up_reader, writer))
+            await asyncio.gather(pipe(reader, up_writer, pair), pipe(up_reader, writer, pair))
         finally:
             sessions[name].discard(pair)
+            heard.pop(pair, None)
             save()
             log(f"{name} disconnected")
 
@@ -453,10 +489,15 @@ def gate():
         while open_for:
             await asyncio.sleep(0.5)
             inn = let_in()
+            now = time.monotonic()
             for name, pairs in sessions.items():
                 if name not in inn and pairs:
                     log(f"{name} shut out: cutting the session")
                     hang_up(pairs)
+                for pair in [p for p in pairs if now - heard.get(p, now) > GUEST_IDLE]:
+                    log(f"{name}: nothing sent for {GUEST_IDLE // 60} minutes, cutting the session")
+                    heard[pair] = float("inf")  # cut once
+                    hang_up([pair])
             if inn != open_for:
                 open_for = inn
                 save()

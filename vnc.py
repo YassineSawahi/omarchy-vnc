@@ -56,6 +56,8 @@ GATE_LOG = os.path.join(RUNTIME, "omarchy-vnc.gate.log")
 GATE_LOG_LIMIT = 256 * 1024   # bytes: past this the gate's log starts over
 GUEST_SESSIONS = 2            # at once per guest: a viewer, and one reconnecting
 GUEST_IDLE = 30 * 60          # seconds: a guest session with nothing sent either way is cut
+REFUSAL_QUIET = 60            # seconds: at most one line this often for each refused address
+REFUSALS_KEPT = 256           # refused addresses the gate keeps count for at once
 WAYVNC = ["wayvnc", "--gpu", "--max-fps=60"]
 
 
@@ -373,6 +375,49 @@ def guest(name, action):
     return 2
 
 
+class Refusals:
+    """What the guest door writes down when it hangs up on someone: one line a
+    REFUSAL_QUIET for each address, counting the hang-ups in between. It keeps
+    count for at most `kept` addresses and forgets each one once its quiet time
+    is over, whatever it still counted; hang-ups it can't put against an address
+    of its own are counted together and share one line per quiet time."""
+
+    def __init__(self, kept, quiet):
+        self.kept, self.quiet = kept, quiet
+        self.addresses = {}    # address → (quiet until, hang-ups not written since), oldest first
+        self.others = 0        # hang-ups not written, from addresses not counted on their own
+        self.others_until = 0.0
+
+    def line(self, address, why, now):
+        """The line to write for this hang-up, or None when it's only counted."""
+        until, missed = self.addresses.get(address, (0, 0))
+        if now < until:
+            self.addresses[address] = (until, missed + 1)
+            return None
+        self.addresses.pop(address, None)
+        # Entries go in when their quiet time starts, so the ones that are over
+        # come first. Forget them; what they still counted goes to the others.
+        while self.addresses:
+            first, (until, uncounted) = next(iter(self.addresses.items()))
+            if until > now:
+                break
+            del self.addresses[first]
+            self.others += uncounted
+        if len(self.addresses) >= self.kept:
+            self.others += 1
+            if now < self.others_until:
+                return None
+            self.others_until = now + self.quiet
+            n, self.others = self.others, 0
+            return f"hung up on {n} connection{'s' if n != 1 else ''} from addresses it isn't counting on their own"
+        self.addresses[address] = (now + self.quiet, 0)
+        more = [f"{missed} more since the last line"] if missed else []
+        if self.others:
+            more.append(f"{self.others} more from other addresses")
+            self.others = 0
+        return f"hung up on {address}: {why}" + (f" ({'; '.join(more)})" if more else "")
+
+
 def gate():
     """The guest door: pass guests who are let in through to wayvnc, hang up on
     everyone else, cut a guest's sessions once they're shut out, and leave
@@ -385,7 +430,7 @@ def gate():
     sessions = {}  # name → {(guest side, wayvnc side), …}
     starting = {}  # name → sessions still reaching wayvnc
     heard = {}     # (guest side, wayvnc side) → when either side last sent something
-    hung_up = {}   # address → (quiet until, hang-ups not logged since)
+    refusals = Refusals(REFUSALS_KEPT, REFUSAL_QUIET)
     open_for = let_in()
     closing = False
 
@@ -400,17 +445,9 @@ def gate():
         print(time.strftime("%F %T"), message, flush=True)
 
     def refuse(address, why):
-        """Log a hang-up, at most once a minute for each address."""
-        now = time.monotonic()
-        until, missed = hung_up.get(address, (0, 0))
-        if now < until:
-            hung_up[address] = (until, missed + 1)
-            return
-        log(f"hung up on {address}: {why}" + (f" ({missed} more since the last line)" if missed else ""))
-        if len(hung_up) > 256:
-            for a in [a for a, (u, m) in hung_up.items() if u < now and not m]:
-                del hung_up[a]
-        hung_up[address] = (now + 60, 0)
+        line = refusals.line(address, why, time.monotonic())
+        if line:
+            log(line)
 
     def save():
         if closing:  # sessions winding down mustn't bring the state back
